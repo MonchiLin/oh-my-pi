@@ -59,6 +59,29 @@ describe("ModelsConfigSchema compat overrides", () => {
 });
 
 describe("ModelsConfigSchema model fields", () => {
+	test("loads per-model image eviction and lets an override switch batching off", async () => {
+		const config = (policy: string) =>
+			providerWith({
+				api: "anthropic-messages",
+				models: ["shots", "review"].map(id => ({ id, input: ["text", "image"], imageEvictionPolicy: policy })),
+				modelOverrides: { review: { imageEvictionPolicy: "exact" } },
+			});
+		expect(ModelsConfigSchema(config("batch"))).toBeInstanceOf(OmpErrors);
+		const file = path.join(TempDir.createSync("models-images-").path(), "models.yml");
+		fs.writeFileSync(file, JSON.stringify(config("batched")));
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			const registry = new ModelRegistry(authStorage, file);
+			await registry.refresh("offline");
+			expect(registry.getError()).toBeUndefined();
+			const models = registry.getAll().filter(model => model.provider === "p");
+			expect(models.find(model => model.id === "shots")?.imageEvictionPolicy).toBe("batched");
+			expect(models.find(model => model.id === "review")?.imageEvictionPolicy).toBe("exact");
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	test("accepts the cl100k tokenizer and rejects an unknown one", () => {
 		const config = (tokenizer: string) =>
 			providerWith({ models: [{ id: "legacy-gpt-4", api: "openai-completions", tokenizer }] });

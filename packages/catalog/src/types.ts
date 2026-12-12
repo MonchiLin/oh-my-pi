@@ -1829,6 +1829,8 @@ export interface Model<TApi extends Api = Api> {
 	 * gateway in front of a vendor with a higher limit.
 	 */
 	imageCountBudget?: number;
+	/** Whether to reserve room for future screenshots by omitting older tool images in batches. */
+	imageEvictionPolicy?: "exact" | "batched";
 	/**
 	 * Snapcompact frame shape for this model, from user or extension
 	 * configuration. Replaces the model line's eval default (a gateway may

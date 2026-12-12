@@ -248,6 +248,80 @@ async function anthropicRequestBody(model: Model<"anthropic-messages">, context:
 	return JSON.stringify(await promise);
 }
 
+describe("batched tool images", () => {
+	const model = { ...ANTHROPIC_PROXY_MODEL, imageCountBudget: 8, imageEvictionPolicy: "batched" } as const;
+	const turn = (i: number) => [assistant([text("check")]), toolResult(i, [text(`result-${i}`), image(`${i}`)])];
+	const history = (n: number) => seq(n, turn).flat();
+
+	it("keeps the rewritten prefix stable through the next two screenshots and across retries", () => {
+		const original = ctx(history(9));
+		const first = clampProviderContextImages(original, model);
+		expect(imageData(first)).toEqual(["3", "4", "5", "6", "7", "8"]);
+		expect(clampProviderContextImages(ctx(history(9)), model)).toEqual(first);
+		for (const count of [10, 11]) {
+			const next = clampProviderContextImages(ctx(history(count)), model);
+			expect(next.messages.slice(0, first.messages.length)).toEqual(first.messages);
+			expect(imageData(next).at(-1)).toBe(String(count - 1));
+		}
+		expect(imageData(clampProviderContextImages(ctx(history(12)), model))).toEqual(["6", "7", "8", "9", "10", "11"]);
+		expect(imageData(clampProviderContextImages(original, { ...model, imageEvictionPolicy: "exact" }))).toEqual(
+			seq(8, i => String(i + 1)),
+		);
+		expect(imageData(original)).toEqual(seq(9, String));
+	});
+
+	it("protects parallel results and does not evict them when a text-only turn follows", () => {
+		const latest = seq(8, i => `new-${i}`);
+		const messages = [
+			...history(3),
+			assistant([text("compare")]),
+			toolResult(3, latest.slice(0, 2).map(image)),
+			toolResult(4, latest.slice(2).map(image)),
+		];
+		const first = clampProviderContextImages(ctx(messages), model);
+		expect(imageData(first)).toEqual(latest);
+		const next = clampProviderContextImages(ctx([...messages, assistant([text("done")]), user("again")]), model);
+		expect(next.messages.slice(0, messages.length)).toEqual(first.messages);
+	});
+
+	it("stops extra drops before a retained user attachment, developer image or archive", () => {
+		const content = [image("reference")];
+		for (const protectedMessage of [
+			user(content),
+			{ ...user(content), historyRewriteAt: 1 },
+			{ role: "developer" as const, content, timestamp: 0 },
+		]) {
+			const context = ctx([...history(2), protectedMessage, ...seq(6, i => turn(i + 2)).flat()]);
+			expect(imageData(clampProviderContextImages(context, model))).toEqual([
+				"reference",
+				"2",
+				"3",
+				"4",
+				"5",
+				"6",
+				"7",
+			]);
+		}
+	});
+
+	it("applies the hard cap even to a single oversized input and counts computer metadata once", () => {
+		const many = ctx([
+			toolResult(
+				0,
+				seq(10, i => image(String(i))),
+			),
+		]);
+		expect(imageData(clampProviderContextImages(many, model))).toEqual(seq(8, i => String(i + 2)));
+		const computer = ctx(seq(9, i => computerTurn(i, `${i}`)).flat());
+		const result = clampProviderContextImages(computer, {
+			...OPENAI_RESPONSES_MODEL,
+			imageCountBudget: 8,
+			imageEvictionPolicy: "batched",
+		});
+		expect(imageData(result)).toEqual(["3", "4", "5", "6", "7", "8"]);
+	});
+});
+
 describe("provider context image budgets", () => {
 	it("drops the oldest images above the provider count cap, noting them beside preserved text", () => {
 		const context = ctx(seq(31, i => user([text(`text-${i}`), image(`image-${i}`)], i)));

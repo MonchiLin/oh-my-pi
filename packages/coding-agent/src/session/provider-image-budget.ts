@@ -58,20 +58,45 @@ const REQUEST_ENVELOPE_BYTES = 64_000;
  * A computer result on a route that sends its metadata screenshot counts as
  * that one image, whatever its content holds ({@link sentScreenshotBytes}).
  */
-function countImages(context: Context, metadataWire: boolean): number {
+function messageImageCount(message: Message, metadataWire: boolean): number {
+	if (message.role === "assistant") return 0;
+	if (sentScreenshotBytes(message, metadataWire) !== undefined) return 1;
+	if (!Array.isArray(message.content)) return 0;
 	let count = 0;
-	for (const message of context.messages) {
-		if (message.role === "assistant") continue;
-		if (sentScreenshotBytes(message, metadataWire) !== undefined) {
-			count++;
-			continue;
-		}
-		if (!Array.isArray(message.content)) continue;
-		for (const part of message.content) {
-			if (part.type === "image") count++;
-		}
+	for (const part of message.content) {
+		if (part.type === "image") count++;
 	}
 	return count;
+}
+
+/**
+ * Replay input groups between assistant replies so retries and resumed sessions choose the same prefix.
+ * At overflow, free up to a quarter of the budget beyond the required drops. Never spend that extra
+ * allowance on the incoming group or cross a user/developer image the exact policy would retain.
+ */
+function batchedImageDrops(context: Context, metadataWire: boolean, budget: number, required: number): number {
+	const target = budget - Math.floor(budget / 4);
+	let count = 0;
+	let beforeGroup = 0;
+	let dropped = 0;
+	let limit = Number.POSITIVE_INFINITY;
+	for (let index = 0; index <= context.messages.length; index++) {
+		const message = context.messages[index];
+		if (!message || message.role === "assistant") {
+			if (count - dropped > budget) {
+				dropped = Math.max(count - budget, Math.min(beforeGroup, count - target));
+			}
+			beforeGroup = count;
+			continue;
+		}
+		const images = messageImageCount(message, metadataWire);
+		if (images === 0) continue;
+		if (message.role !== "toolResult" && count + images > required) {
+			limit = Math.min(limit, Math.max(required, count));
+		}
+		count += images;
+	}
+	return Math.min(limit, dropped);
 }
 
 function inlineImageBytes(image: ImageContent, model: Model): number {
@@ -238,18 +263,24 @@ function clampImages(context: Context, state: ImageBudgetState): Context {
 /**
  * Drops oldest transient image blocks so outgoing vision requests fit the active provider's image cap.
  *
- * {@link countImages} counts exactly the roles {@link clampImages} can drop, so the
+ * {@link messageImageCount} counts exactly the roles {@link clampImages} can drop, so the
  * budget is always fully spendable and the clamp never evicts an input image
  * on behalf of a model output.
  */
 export function clampProviderContextImages(context: Context, model: Model): Context {
 	if (!model.input.includes("image")) return context;
 	const metadataWire = sendsComputerScreenshotMetadata(model);
-	const totalImages = countImages(context, metadataWire);
-	const remainingDrops = totalImages - providerImageBudget(model);
-	if (remainingDrops <= 0) return context;
+	const budget = providerImageBudget(model);
+	if (!Number.isFinite(budget)) return context;
+	let totalImages = 0;
+	for (const message of context.messages) totalImages += messageImageCount(message, metadataWire);
+	const required = totalImages - budget;
+	if (required <= 0) return context;
 	return clampImages(context, {
-		remainingDrops,
+		remainingDrops:
+			model.imageEvictionPolicy === "batched" && budget >= 4
+				? batchedImageDrops(context, metadataWire, budget, required)
+				: required,
 		inlineBytes: 0,
 		byteBudget: Number.POSITIVE_INFINITY,
 		model,
@@ -395,7 +426,7 @@ export function clampProviderContextImageBytes(context: Context, model: Model): 
 	if (byteBudget === undefined) return context;
 	const metadataWire = sendsComputerScreenshotMetadata(model);
 	let inlineBytes = 0;
-	// Assistant images are model outputs no serializer replays (see countImages): never charged.
+	// Assistant images are model outputs no serializer replays (see messageImageCount): never charged.
 	for (const message of context.messages) {
 		if (message.role !== "assistant") inlineBytes += sentImageBytes(message, model, metadataWire);
 	}

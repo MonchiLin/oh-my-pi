@@ -4,6 +4,7 @@
 
 ### Added
 
+- Set `imageEvictionPolicy: batched` on a model in `models.yml` to omit older tool images in batches, reducing prompt cache rebuilds during repeated screenshots.
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 
